@@ -1,0 +1,91 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+  filelog:
+    include:
+      - /var/lib/docker/containers/*/*-json.log
+    start_at: end
+    include_file_path: true
+    operators:
+      - type: json_parser
+      - type: move
+        from: attributes.log
+        to: body
+      - type: time_parser
+        parse_from: attributes.time
+        layout_type: gotime
+        layout: "2006-01-02T15:04:05.999999999Z07:00"
+
+  docker_stats:
+    endpoint: unix:///var/run/docker.sock
+    collection_interval: 15s
+    api_version: "${env:DOCKER_API_VERSION}"
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+  resource:
+    attributes:
+      - action: upsert
+        key: deployment.environment
+        value: ${env:OBS_ENVIRONMENT}
+      - action: upsert
+        key: service.namespace
+        value: ${env:OBS_SERVICE_NAMESPACE}
+  attributes/loki_labels:
+    actions:
+      - action: extract
+        key: log.file.name
+        pattern: '^(?P<container_id>[a-f0-9]{64})-json\.log$'
+      - action: upsert
+        key: loki.attribute.labels
+        value: stream,container_id
+      - action: upsert
+        key: loki.resource.labels
+        value: deployment.environment,service.namespace
+  batch:
+    timeout: 5s
+    send_batch_size: 1024
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    namespace: otelcol
+  loki:
+    endpoint: http://loki:3100/loki/api/v1/push
+    default_labels_enabled:
+      exporter: true
+      job: false
+      instance: false
+      level: false
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+
+service:
+  extensions: [health_check]
+  pipelines:
+    metrics:
+      receivers: [otlp, docker_stats]
+      processors: [memory_limiter, resource, batch]
+      exporters: [prometheus]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp/tempo]
+    logs:
+      receivers: [otlp, filelog]
+      processors: [memory_limiter, resource, attributes/loki_labels, batch]
+      exporters: [loki]
